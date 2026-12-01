@@ -305,22 +305,39 @@ export const infinite = (<Data, Error>(useSWRNext: SWRHook) =>
           Data,
           SWRInfiniteCacheValue<Data[], any>
         >(cache, infiniteKey)
+        const cachedData = getInfiniteCache().data
+
+        // Page keys are derived from the previous page's data, so walk the
+        // aggregate cache and use it as the source of truth for loaded pages.
+        // This also syncs the per-page caches after a local mutation.
+        const loadedSize = isUndefined(cachedData) ? 0 : cachedData.length
+        const pagesToSync = Math.max(size, loadedSize)
         let previousPageData = null
-        for (let i = 0; i < size; ++i) {
-          const [pageKey] = serialize(getKey(i, previousPageData))
-          const [getCache] = createCacheHelper<
+        for (let i = 0; i < pagesToSync; ++i) {
+          const [pageKey, pageArg] = serialize(getKey(i, previousPageData))
+          const [getCache, setCache] = createCacheHelper<
             Data,
             SWRInfiniteCacheValue<Data, any>
           >(cache, pageKey)
-          // Get the cached page data.
-          const pageData = pageKey ? getCache().data : UNDEFINED
+          const cachedPageData = pageKey ? getCache().data : UNDEFINED
+          const hasSnapshotPage =
+            !isUndefined(cachedData) && !isUndefined(cachedData[i])
+          const pageData = hasSnapshotPage ? cachedData[i] : cachedPageData
 
-          // Call `mutate` with infinte cache data if we can't get it from the page cache.
+          // If a page is missing within the requested size, let the SWR
+          // fetcher load it. Otherwise there's nothing left to sync.
           if (isUndefined(pageData)) {
-            return mutate(getInfiniteCache().data)
+            if (i < size) {
+              return mutate(cachedData)
+            }
+            break
           }
 
-          data.push(pageData)
+          if (pageKey && hasSnapshotPage && pageData !== cachedPageData) {
+            setCache({ data: pageData, _k: pageArg })
+          }
+
+          if (i < size) data.push(pageData)
           previousPageData = pageData
         }
         return mutate(data)

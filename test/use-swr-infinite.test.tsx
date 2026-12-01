@@ -259,6 +259,69 @@ describe('useSWRInfinite', () => {
     expect(requests).toEqual(7) // revalidate page 0, load page 3
   })
 
+  it('should keep a locally deleted item deleted when loading more', async () => {
+    const key = createKey()
+    let items = [1, 2, 3, 4, 5, 6].map(id => ({ id }))
+    const requests: Array<number | null> = []
+
+    function Page() {
+      const { data, size, setSize, mutate } = useSWRInfinite(
+        (index, previousPageData) => {
+          if (index === 0) return [key, null]
+          if (!previousPageData.length) return null
+          return [key, previousPageData[previousPageData.length - 1].id]
+        },
+        ([, cursor]: [string, number | null]) => {
+          requests.push(cursor)
+          return createResponse(
+            items
+              .filter(item => cursor === null || item.id > cursor)
+              .slice(0, 2)
+          )
+        },
+        { revalidateFirstPage: false }
+      )
+
+      return (
+        <div>
+          <div>
+            data:
+            {data
+              ? data.map(page => page.map(item => item.id).join(',')).join('|')
+              : ''}
+          </div>
+          <button onClick={() => setSize(size + 1)}>load more</button>
+          <button
+            onClick={() => {
+              items = items.filter(item => item.id !== 4)
+              mutate(
+                pages => pages.map(page => page.filter(item => item.id !== 4)),
+                { revalidate: false }
+              )
+            }}
+          >
+            delete
+          </button>
+        </div>
+      )
+    }
+
+    renderWithConfig(<Page />)
+    await screen.findByText('data:1,2')
+
+    fireEvent.click(screen.getByText('load more'))
+    await screen.findByText('data:1,2|3,4')
+
+    fireEvent.click(screen.getByText('delete'))
+    await screen.findByText('data:1,2|3')
+
+    requests.length = 0
+    fireEvent.click(screen.getByText('load more'))
+
+    await screen.findByText('data:1,2|3|5,6')
+    expect(requests).toEqual([3])
+  })
+
   it('should not revalidate page 0 when revalidateFirstPage is false', async () => {
     let requests = 0
     const key = createKey()
