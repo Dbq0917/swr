@@ -417,6 +417,16 @@ export type ProviderConfiguration = {
    * @returns Optional cleanup function to remove the listener
    */
   initReconnect: (callback: () => void) => (() => void) | void
+  /**
+   * Maximum number of cache keys associated with a tag that `revalidateTag`
+   * revalidates concurrently. A tag may be attached to thousands of keys;
+   * capping the fan-out prevents the browser connection pool from being
+   * exhausted by a single tag refresh. Keys already being revalidated are
+   * joined instead of starting duplicate requests.
+   *
+   * @defaultValue 4
+   */
+  tagRevalidationConcurrency?: number
 }
 
 /**

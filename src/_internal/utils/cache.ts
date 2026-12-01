@@ -5,6 +5,7 @@ import { internalMutate } from './mutate'
 import { SWRGlobalState } from './global-state'
 import { getTimestamp } from './timestamp'
 import * as revalidateEvents from '../events'
+import { createConcurrencyGate } from './concurrency'
 
 import type {
   Cache,
@@ -25,6 +26,13 @@ const revalidateAllKeys = (
     if (revalidators[key][0]) revalidators[key][0](type)
   }
 }
+
+const DEFAULT_TAG_REVALIDATION_CONCURRENCY = 4
+
+const normalizeTagConcurrency = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : DEFAULT_TAG_REVALIDATION_CONCURRENCY
 
 export const initCache = <Data = any>(
   provider: Cache<Data>,
@@ -80,11 +88,62 @@ export const initCache = <Data = any>(
         delete keyTags[key]
       }
     }
+    // One gate per cache bounds the whole tag fan-out. Without it a tag
+    // attached to thousands of keys would flatten into thousands of
+    // simultaneous requests and exhaust the browser connection pool.
+    const tagConcurrencyGate = createConcurrencyGate(
+      normalizeTagConcurrency(options?.tagRevalidationConcurrency)
+    )
+    // Per-key promises for tag revalidations still in flight. Overlapping
+    // refreshes that touch the same key (the same tag fired twice, or keys
+    // shared by several tags) join the running work and reuse its result.
+    const tagKeyRevalidations = new Map<string, Promise<unknown>>()
+    // Whole-tag runs currently settling, so concurrent calls for one tag
+    // share a single batched run instead of flattening the key set again.
+    const tagRevalidationRuns = new Map<
+      string,
+      Promise<Array<any | undefined>>
+    >()
+
+    const revalidateTagKey = (key: string): Promise<any | undefined> => {
+      const inFlight = tagKeyRevalidations.get(key)
+      if (inFlight) return inFlight as Promise<any | undefined>
+
+      // The gate keeps the peak in-flight count at the configured limit;
+      // the rejection handler isolates a single key failure so the rest of
+      // the batch still runs and the aggregate promise always settles.
+      const task = tagConcurrencyGate
+        .run(() => internalMutate(provider, key))
+        .then(
+          value => value,
+          () => undefined
+        )
+      tagKeyRevalidations.set(key, task)
+      task.then(
+        () => tagKeyRevalidations.delete(key),
+        () => tagKeyRevalidations.delete(key)
+      )
+      return task
+    }
+
     const revalidateTag: TagRevalidator = tag => {
       const keys = tagKeys[tag]
-      return keys
-        ? Promise.all([...keys].map(key => internalMutate(provider, key)))
-        : Promise.resolve([])
+      if (!keys || keys.size === 0) return Promise.resolve([])
+
+      const runningRun = tagRevalidationRuns.get(tag)
+      if (runningRun) return runningRun
+
+      // `tagKeys` stores a Set, but deduplicate explicitly so the batch is
+      // always a unique key list regardless of how it is collected.
+      const uniqueKeys = [...new Set(keys)]
+      const run = Promise.all(uniqueKeys.map(revalidateTagKey))
+
+      tagRevalidationRuns.set(tag, run)
+      run.then(
+        () => tagRevalidationRuns.delete(tag),
+        () => tagRevalidationRuns.delete(tag)
+      )
+      return run
     }
 
     const subscriptions: Record<string, ((current: any, prev: any) => void)[]> =
@@ -136,6 +195,8 @@ export const initCache = <Data = any>(
       for (const key in MUTATION) MUTATION[key] = [ts, ts]
       for (const tag in tagKeys) delete tagKeys[tag]
       for (const key in keyTags) delete keyTags[key]
+      tagKeyRevalidations.clear()
+      tagRevalidationRuns.clear()
 
       // Delete all entries — including the special `useSWRInfinite` and
       // `useSWRSubscription` keys — and notify the subscribers of each key

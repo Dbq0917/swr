@@ -311,4 +311,193 @@ describe('useSWR - tags', () => {
     expect(fetcherCalls).toBe(1)
     screen.getByText('data:')
   })
+
+  it('limits concurrent tag revalidation to the configured cap and finishes every key', async () => {
+    const keyCount = 12
+    const concurrency = 4
+    const delay = 20
+    const tag = createKey()
+    const keys = Array.from({ length: keyCount }, () => createKey())
+
+    let revalidateTag!: TagRevalidator
+    let version = 0
+    let active = 0
+    let peak = 0
+    let completed = 0
+    const calls: string[] = []
+
+    const fetcher = (key: string) => {
+      calls.push(key)
+      active += 1
+      peak = Math.max(peak, active)
+      return new Promise<string>(resolve => {
+        setTimeout(() => {
+          active -= 1
+          completed += 1
+          resolve(`${key}:v${version}`)
+        }, delay)
+      })
+    }
+
+    function TaggedItem({ k }: { k: string }) {
+      const { data } = useSWR(k, fetcher, {
+        tags: [tag],
+        dedupingInterval: 0
+      })
+      return <div>{data}</div>
+    }
+
+    function Page() {
+      revalidateTag = useSWRConfig().revalidateTag
+      return (
+        <>
+          {keys.map(k => (
+            <TaggedItem key={k} k={k} />
+          ))}
+        </>
+      )
+    }
+
+    renderWithConfig(<Page />, {
+      tagRevalidationConcurrency: concurrency
+    })
+
+    // Wait for the initial mount wave to settle, then reset the probe so it
+    // only measures the tag-triggered batch.
+    await Promise.all(keys.map(k => screen.findByText(`${k}:v0`)))
+    active = 0
+    peak = 0
+    completed = 0
+    calls.length = 0
+
+    version = 1
+    await act(async () => {
+      await revalidateTag(tag)
+    })
+
+    expect(peak).toBeLessThanOrEqual(concurrency)
+    // The gate is a real sliding window: four requests overlap, so the batch
+    // is neither unbounded nor degraded to a serial queue.
+    expect(peak).toBe(concurrency)
+    expect(completed).toBe(keyCount)
+    expect(calls).toHaveLength(keyCount)
+    await Promise.all(keys.map(k => screen.findByText(`${k}:v1`)))
+  })
+
+  it('isolates a failing key so the rest of the tag batch still settles', async () => {
+    const tag = createKey()
+    const goodKeyA = createKey()
+    const goodKeyB = createKey()
+    const badKey = createKey()
+    const allKeys = [goodKeyA, goodKeyB, badKey]
+
+    let revalidateTag!: TagRevalidator
+    let version = 0
+    const calls: Record<string, number> = {}
+
+    const fetcher = (key: string) => {
+      calls[key] = (calls[key] || 0) + 1
+      if (key === badKey) return Promise.reject(new Error('tag-boom'))
+      return Promise.resolve(`fresh:${key}:v${version}`)
+    }
+
+    function TaggedItem({ k }: { k: string }) {
+      const { data, error } = useSWR(k, fetcher, {
+        tags: [tag],
+        shouldRetryOnError: false,
+        dedupingInterval: 0
+      })
+      return <div>{error ? `error:${error.message}` : data}</div>
+    }
+
+    function Page() {
+      revalidateTag = useSWRConfig().revalidateTag
+      return (
+        <>
+          {allKeys.map(k => (
+            <TaggedItem key={k} k={k} />
+          ))}
+        </>
+      )
+    }
+
+    renderWithConfig(<Page />, { tagRevalidationConcurrency: 2 })
+    await screen.findByText(`fresh:${goodKeyA}:v0`)
+    await screen.findByText(`fresh:${goodKeyB}:v0`)
+    await screen.findByText('error:tag-boom')
+
+    version = 1
+    await act(async () => {
+      const results = await revalidateTag(tag)
+      expect(results).toHaveLength(allKeys.length)
+    })
+
+    await screen.findByText(`fresh:${goodKeyA}:v1`)
+    await screen.findByText(`fresh:${goodKeyB}:v1`)
+    expect(screen.getAllByText('error:tag-boom')).toHaveLength(1)
+    expect(calls[goodKeyA]).toBe(2)
+    expect(calls[goodKeyB]).toBe(2)
+    expect(calls[badKey]).toBe(2)
+  })
+
+  it('reuses the in-flight result when overlapping tag refreshes share a key', async () => {
+    const tagA = createKey()
+    const tagB = createKey()
+    // More keys than the gate cap so some work is still queued when the
+    // second overlapping refresh is initiated.
+    const keys = Array.from({ length: 6 }, () => createKey())
+
+    let revalidateTag!: TagRevalidator
+    const calls: Record<string, number> = {}
+    let releaseRefresh: () => void = () => {}
+    const refreshGate = new Promise<void>(resolve => {
+      releaseRefresh = resolve
+    })
+    let armed = false
+
+    const fetcher = (key: string) => {
+      calls[key] = (calls[key] || 0) + 1
+      if (!armed) return Promise.resolve('initial')
+      return refreshGate.then(() => 'refreshed')
+    }
+
+    function TaggedItem({ k }: { k: string }) {
+      const { data } = useSWR(k, fetcher, {
+        tags: [tagA, tagB],
+        dedupingInterval: 0
+      })
+      return (
+        <div>
+          {k}:{data}
+        </div>
+      )
+    }
+
+    function Page() {
+      revalidateTag = useSWRConfig().revalidateTag
+      return (
+        <>
+          {keys.map(k => (
+            <TaggedItem key={k} k={k} />
+          ))}
+        </>
+      )
+    }
+
+    renderWithConfig(<Page />, { tagRevalidationConcurrency: 2 })
+    await Promise.all(keys.map(k => screen.findByText(`${k}:initial`)))
+
+    armed = true
+    await act(async () => {
+      const firstRun = revalidateTag(tagA)
+      const secondRun = revalidateTag(tagB)
+      releaseRefresh()
+      await Promise.all([firstRun, secondRun])
+    })
+
+    for (const key of keys) {
+      expect(calls[key]).toBe(2)
+      await screen.findByText(`${key}:refreshed`)
+    }
+  })
 })
