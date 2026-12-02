@@ -73,12 +73,22 @@ describe('Utils', () => {
     expect(hash([Symbol('key')])).toMatch(hash([Symbol('key')]))
     expect(hash([Symbol('key')])).toMatch(hash([Symbol.for('key')]))
 
-    // Set, Map, Buffer...
-    const set = new Set()
-    expect(hash([set])).not.toMatch(hash([new Set()]))
+    // Set and Map are hashed by their contents
+    const set = new Set([1, 2])
+    expect(hash([set])).toMatch(hash([new Set([2, 1])]))
     expect(hash([set])).toMatch(hash([set]))
-    const map = new Map()
-    expect(hash([map])).not.toMatch(hash([new Map()]))
+    const map = new Map([
+      ['a', 1],
+      ['b', 2]
+    ])
+    expect(hash([map])).toMatch(
+      hash(
+        new Map([
+          ['b', 2],
+          ['a', 1]
+        ])
+      )
+    )
     expect(hash([map])).toMatch(hash([map]))
     const buffer = new ArrayBuffer(0)
     expect(hash([buffer])).not.toMatch(hash([new ArrayBuffer(0)]))
