@@ -228,6 +228,8 @@ export const useSWRHandler = <Data = any, Error = any>(
       State<Data, any> & {
         // The original key arguments.
         _k?: Key
+        // The cache write timestamp used for eviction.
+        _ts?: number
       }
     >(cache, key)
 
@@ -277,6 +279,7 @@ export const useSWRHandler = <Data = any, Error = any>(
       // We only select the needed fields from the state.
       const snapshot = mergeObjects(state)
       delete snapshot._k
+      delete snapshot._ts
 
       const shouldStartRequest = (() => {
         if (!key) return false

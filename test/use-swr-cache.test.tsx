@@ -11,6 +11,26 @@ import {
   renderWithGlobalCache
 } from './utils'
 
+const createQuotaProvider = (entries, limit) => {
+  const cache = new Map(entries)
+  return {
+    cache,
+    provider: {
+      keys: () => cache.keys(),
+      get: key => cache.get(key),
+      set: (key, value) => {
+        if (!cache.has(key) && cache.size >= limit) {
+          const error = new Error('Quota exceeded')
+          error.name = 'QuotaExceededError'
+          throw error
+        }
+        cache.set(key, value)
+      },
+      delete: key => cache.delete(key)
+    }
+  }
+}
+
 describe('useSWR - cache provider', () => {
   let provider
 
@@ -38,6 +58,52 @@ describe('useSWR - cache provider', () => {
 
     expect(provider.get(keys[0])?.data).toBe(fetcher(keys[0]))
     expect(provider.get(keys[1])?.data).toBe(fetcher(keys[1]))
+  })
+
+  it('should evict the coldest cache entry when the quota is exceeded', async () => {
+    const keys = [createKey(), createKey(), createKey()]
+    const { cache, provider: quotaProvider } = createQuotaProvider(
+      [
+        [keys[0], { data: 'cold', _ts: 1 }],
+        [keys[1], { data: 'warm', _ts: 2 }]
+      ],
+      2
+    )
+
+    function Page() {
+      const { data } = useSWR(keys[2], () => 'new value')
+      return <div>{data}</div>
+    }
+
+    renderWithConfig(<Page />, { provider: () => quotaProvider })
+    await screen.findByText('new value')
+
+    expect(cache.has(keys[0])).toBe(false)
+    expect(cache.get(keys[1])?.data).toBe('warm')
+    expect(cache.get(keys[2])?.data).toBe('new value')
+  })
+
+  it('should evict entries without a timestamp first', async () => {
+    const keys = [createKey(), createKey(), createKey()]
+    const { cache, provider: quotaProvider } = createQuotaProvider(
+      [
+        [keys[0], { data: 'legacy value' }],
+        [keys[1], { data: 'recent value', _ts: Date.now() }]
+      ],
+      2
+    )
+
+    function Page() {
+      const { data } = useSWR(keys[2], () => 'new value')
+      return <div>{data}</div>
+    }
+
+    renderWithConfig(<Page />, { provider: () => quotaProvider })
+    await screen.findByText('new value')
+
+    expect(cache.has(keys[0])).toBe(false)
+    expect(cache.get(keys[1])?.data).toBe('recent value')
+    expect(cache.get(keys[2])?.data).toBe('new value')
   })
 
   it('should be able to read from the initial cache with updates', async () => {

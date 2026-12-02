@@ -1,6 +1,6 @@
 import { defaultConfigOptions } from './web-preset'
 import { IS_SERVER } from './env'
-import { UNDEFINED, mergeObjects, noop } from './shared'
+import { UNDEFINED, isUndefined, mergeObjects, noop } from './shared'
 import { internalMutate } from './mutate'
 import { SWRGlobalState } from './global-state'
 import { getTimestamp } from './timestamp'
@@ -14,8 +14,23 @@ import type {
   ProviderConfiguration,
   GlobalState,
   Unloader,
-  TagRevalidator
+  TagRevalidator,
+  State
 } from '../types'
+
+type CacheStateWithTimestamp<Data = any> = State<Data> & {
+  _ts?: number
+}
+
+const isQuotaExceededError = (error: any): boolean =>
+  !!error &&
+  (error.name === 'QuotaExceededError' ||
+    error.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    error.code === 22 ||
+    error.code === 1014)
+
+const getWriteTimestamp = (state: CacheStateWithTimestamp | undefined) =>
+  state && typeof state._ts === 'number' ? state._ts : -Infinity
 
 const revalidateAllKeys = (
   revalidators: Record<string, RevalidateCallback[]>,
@@ -52,6 +67,9 @@ export const initCache = <Data = any>(
     // If there's no global state bound to the provider, create a new one with the
     // new mutate function.
     const EVENT_REVALIDATORS = Object.create(null)
+    const MUTATION: GlobalState[1] = Object.create(null)
+    const FETCH: GlobalState[2] = Object.create(null)
+    const PRELOAD: GlobalState[3] = Object.create(null)
 
     const mutate = internalMutate.bind(UNDEFINED, provider) as ScopedMutator
     let unmount = noop
@@ -106,19 +124,86 @@ export const initCache = <Data = any>(
         }
       }
     }
+
+    let lastWriteTimestamp = 0
+    const getCacheWriteTimestamp = () => {
+      const now = Date.now()
+      lastWriteTimestamp =
+        now > lastWriteTimestamp ? now : lastWriteTimestamp + 1
+      return lastWriteTimestamp
+    }
+
+    const evictCacheEntry = (keyToKeep: string): boolean => {
+      let unpinnedKey: string | undefined
+      let unpinnedTimestamp = Infinity
+      let pinnedKey: string | undefined
+      let pinnedTimestamp = Infinity
+
+      for (const key of provider.keys()) {
+        if (key === keyToKeep || FETCH[key] || PRELOAD[key]) continue
+
+        const mutation = MUTATION[key]
+        if (mutation && mutation[1] === 0) continue
+
+        const state = provider.get(key) as CacheStateWithTimestamp | undefined
+        if (isUndefined(state)) continue
+
+        const timestamp = getWriteTimestamp(state)
+        const isPinned = !!subscriptions[key]?.length
+        if (isPinned) {
+          if (timestamp < pinnedTimestamp) {
+            pinnedKey = key
+            pinnedTimestamp = timestamp
+          }
+        } else if (timestamp < unpinnedTimestamp) {
+          unpinnedKey = key
+          unpinnedTimestamp = timestamp
+        }
+      }
+
+      const keyToEvict = unpinnedKey || pinnedKey
+      if (!keyToEvict) return false
+
+      const prev = provider.get(keyToEvict)
+      provider.delete(keyToEvict)
+
+      const subs = subscriptions[keyToEvict]
+      if (subs) {
+        for (const fn of subs) {
+          fn({}, prev)
+        }
+      }
+      return true
+    }
+
     const setter = (key: string, value: any, prev: any) => {
-      provider.set(key, value)
+      const nextValue: CacheStateWithTimestamp = {
+        ...value,
+        _ts: getCacheWriteTimestamp()
+      }
+
+      for (;;) {
+        try {
+          provider.set(key, nextValue)
+          break
+        } catch (error) {
+          if (!isQuotaExceededError(error) || !evictCacheEntry(key)) {
+            throw error
+          }
+        }
+      }
+
       const subs = subscriptions[key]
       if (subs) {
         for (const fn of subs) {
-          fn(value, prev)
+          fn(nextValue, prev)
         }
       }
     }
 
     const unload: Unloader = unloadOptions => {
       const state = SWRGlobalState.get(provider) as GlobalState
-      const [, MUTATION, FETCH, PRELOAD] = state
+      const [, mutationTimestamps, fetches, preloads] = state
       const ts = getTimestamp()
 
       // Bump the unload generation so in-flight writes that bypass the
@@ -131,9 +216,11 @@ export const initCache = <Data = any>(
       // fail the concurrent request marker check, and mutations fail the
       // timestamp race check. Mutation timestamps are overwritten instead of
       // deleted because ongoing mutations read them on resolution.
-      for (const key in FETCH) delete FETCH[key]
-      for (const key in PRELOAD) delete PRELOAD[key]
-      for (const key in MUTATION) MUTATION[key] = [ts, ts]
+      for (const key in fetches) delete fetches[key]
+      for (const key in preloads) delete preloads[key]
+      for (const key in mutationTimestamps) {
+        mutationTimestamps[key] = [ts, ts]
+      }
       for (const tag in tagKeys) delete tagKeys[tag]
       for (const key in keyTags) delete keyTags[key]
 
@@ -175,9 +262,9 @@ export const initCache = <Data = any>(
         // Update the state if it's new, or if the provider has been extended.
         SWRGlobalState.set(provider, [
           EVENT_REVALIDATORS,
-          Object.create(null),
-          Object.create(null),
-          Object.create(null),
+          MUTATION,
+          FETCH,
+          PRELOAD,
           mutate,
           setter,
           subscribe,
